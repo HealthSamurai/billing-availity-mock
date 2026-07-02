@@ -61,6 +61,14 @@ Tunables (env):
   AVAILITY_MOCK_PENDING_PCT     % of GET /coverages/{id} that return "In Progress"
                                 (exercise the 202/poll-retry path) (default 0)
   AVAILITY_MOCK_ERROR_PCT       % of submits that return an Availity error (default 0)
+  AVAILITY_MOCK_REJECT_CODE     AAA03 reject reason code emitted for an errored set
+                                (default 79). Set to 42 ("Unable to Respond at Current
+                                Time") to exercise the code-42 transient-retry path
+                                (BIL-2067): the engine re-queues instead of failing.
+  AVAILITY_MOCK_RECOVER_AFTER   N>0 makes the mock reject a member's first N submits
+                                (with REJECT_CODE) then succeed, so a code-42 retry
+                                actually recovers instead of only exhausting. Keyed by
+                                memberId. 0 = disabled (use ERROR_PCT instead). (default 0)
   AVAILITY_MOCK_TEMPLATE        path to a JSON coverage body to return instead of the
                                 built-in one (e.g. the billing repo's
                                 fixtures/availity-response-sample.json)
@@ -91,6 +99,8 @@ _LATENCY_MS = float(os.getenv("AVAILITY_MOCK_LATENCY_MS", "0"))
 _LATENCY_JITTER_MS = float(os.getenv("AVAILITY_MOCK_LATENCY_JITTER_MS", "0"))
 _PENDING_PCT = float(os.getenv("AVAILITY_MOCK_PENDING_PCT", "0"))
 _ERROR_PCT = float(os.getenv("AVAILITY_MOCK_ERROR_PCT", "0"))
+_REJECT_CODE = os.getenv("AVAILITY_MOCK_REJECT_CODE", "79").strip()
+_RECOVER_AFTER = int(os.getenv("AVAILITY_MOCK_RECOVER_AFTER", "0"))
 _TEMPLATE_PATH = os.getenv("AVAILITY_MOCK_TEMPLATE", "").strip()
 _CLIENT_ID = os.getenv("AVAILITY_MOCK_CLIENT_ID", "").strip()
 _CLIENT_SECRET = os.getenv("AVAILITY_MOCK_CLIENT_SECRET", "").strip()
@@ -287,6 +297,26 @@ _TEMPLATE = _load_template()
 _lock = threading.Lock()
 _counts = Counter()           # token / coverages_post / coverage_get / pending / error / unauthorized
 _member_submits = Counter()   # memberId -> POST /coverages count (only if _TRACK_MEMBERS)
+_retry_rejects = Counter()    # memberId -> code-42 rejections so far (only if _RECOVER_AFTER)
+
+
+def _should_reject_set(sub: dict) -> bool:
+    """Decide whether an inbound 270 set gets a reject 271.
+
+    RECOVER_AFTER mode: reject a member's first N submits (keyed by memberId),
+    then let it succeed — so a code-42 retry actually recovers. Falls back to
+    the random ERROR_PCT roll when RECOVER_AFTER is disabled or the member has
+    no id to key on."""
+    if _RECOVER_AFTER > 0:
+        member = sub.get("member")
+        if member:
+            with _lock:
+                seen = _retry_rejects[member]
+                if seen < _RECOVER_AFTER:
+                    _retry_rejects[member] = seen + 1
+                    return True
+            return False
+    return _roll(_ERROR_PCT)
 
 
 def _sleep_latency() -> None:
@@ -470,7 +500,9 @@ def _build_271_set(sub: dict) -> list[str]:
 
 def _build_271_rejection_set(sub: dict) -> list[str]:
     """Build a 271 set carrying a subscriber-level AAA*N* rejection (engine ->
-    x12-response-rejected -> per-request validation error). BHT03 still echoed."""
+    x12-response-rejected -> per-request validation error). BHT03 still echoed.
+    AAA03 reject reason code is _REJECT_CODE (default 79; set 42 for the code-42
+    transient-retry path)."""
     bht = sub["bht03"] or "".join(random.choice("0123456789") for _ in range(8))
     last = sub["last"] or "DOE"
     first = sub["first"] or "JANE"
@@ -486,7 +518,7 @@ def _build_271_rejection_set(sub: dict) -> list[str]:
         "HL*3*2*22*0",
         f"NM1*IL*1*{last}*{first}****MI*{member}",
         f"DMG*D8*{dob}*F",
-        "AAA*N**79*C",
+        f"AAA*N**{_REJECT_CODE}*C",
     ]
     segs.append(f"SE*{len(segs) + 1}*{bht}")
     return segs
@@ -538,7 +570,7 @@ def _build_271_for_270(x12_270: str) -> tuple[str, int, int]:
     out_sets = []
     for s in sets:
         sub = _subscriber_from_set(s)
-        if _roll(_ERROR_PCT):
+        if _should_reject_set(sub):
             out_sets.append(_build_271_rejection_set(sub))
             rejected += 1
         else:
@@ -694,6 +726,13 @@ class _Handler(BaseHTTPRequestHandler):
                 dupes = {m: c for m, c in _member_submits.items() if c > 1}
                 stats["distinct_members"] = len(_member_submits)
                 stats["duplicate_member_submits"] = dupes
+            if _RECOVER_AFTER > 0:
+                stats["reject_code"] = _REJECT_CODE
+                stats["recover_after"] = _RECOVER_AFTER
+                stats["members_in_retry"] = sum(
+                    1 for c in _retry_rejects.values() if c < _RECOVER_AFTER)
+                stats["members_recovered"] = sum(
+                    1 for c in _retry_rejects.values() if c >= _RECOVER_AFTER)
         self._json(200, stats)
 
     def log_message(self, *_args):  # silence per-request stderr noise
@@ -706,6 +745,7 @@ def main():
     print(f"[availity-mock] listening on http://{_HOST}:{_PORT}  (body: {src})")
     print(f"[availity-mock] latency={_LATENCY_MS}±{_LATENCY_JITTER_MS}ms "
           f"pending={_PENDING_PCT}% error={_ERROR_PCT}% "
+          f"reject_code={_REJECT_CODE} recover_after={_RECOVER_AFTER} "
           f"track_members={_TRACK_MEMBERS}")
     print(f"[availity-mock] engines: REST (/token,/coverages) + SOAP (X12 270->271 at /)")
     print(f"[availity-mock] point the payer ExchangeProfile credentials.base-url here")
