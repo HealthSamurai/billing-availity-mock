@@ -62,6 +62,76 @@ curl -s localhost:8090/stats       # call counters (REST + SOAP)
 curl -s -X POST localhost:8090/ -H 'Content-Type: text/xml' --data-binary @core-270.xml
 ```
 
+## Webhook sink (BIL-2117)
+
+The return leg. Everything above is billing calling the clearinghouse; this is
+billing calling the **consumer** once results are ready.
+
+The target is per request — the `CoverageEligibilityRequest` identifier
+`http://aidbox.billing.com/eligibility-webhook-url` — so a test names its own
+receiver rather than intercepting anyone's traffic. There is no shared webhook
+stream to subscribe to.
+
+| | |
+|---|---|
+| `POST /webhook/{slot}?contract=hhax-batch` | record a delivery → `200` accepted / `422` rejected |
+| `GET /webhook/{slot}` | read deliveries back, with `boot_id` |
+| `DELETE /webhook/{slot}` | clear the slot |
+| `PUT /webhook/{slot}/behavior` | `{"status": 500, "times": 2}` — force a response |
+
+`{slot}` is any `[A-Za-z0-9._-]` token the test picks, so concurrent runs never
+read each other's deliveries.
+
+### The contract check is the point
+
+`contract=hhax-batch` validates the body exactly as the consumer does —
+`EligibilityBatchCompletedEvent` in platform-eligibility-service, the body type of
+`POST /eligibility_service/v1/eligibility-bundle-event`:
+
+```json
+{"event": "...", "timestamp": "...", "data": {"batch-id": "...", "tenant-id": "..."}}
+```
+
+All three fields are required, so a missing `data` alone is a 422.
+
+Without this, a sink answers 200 to anything and reports "delivered" while the
+consumer rejects every call. That is how the BIL-2117 payload change went
+unnoticed: it flattened the body to `{event, delivery-id, timestamp, batch-id}`,
+the consumer's model rejected it with 422, and billing classifies every 4xx except
+429 as permanent — so each webhook settled `failed` on attempt 1, with no retry,
+under a ticket titled "Guarantee delivery".
+
+The validator is hand-rolled so this file stays stdlib-only; it is cross-checked
+against the real pydantic model, verdict and error `loc` alike.
+
+### Restarts look like missing webhooks
+
+State is in memory in a single replica, and GKE Autopilot relocates a pod this
+small regularly. A relocated pod is indistinguishable from "the webhook never
+arrived" — the same empty slot either way, on the one signal the test exists to
+watch.
+
+So every read carries `boot_id`. Read it before the run and again with the
+results:
+
+| `boot_id` | delivery | meaning |
+|---|---|---|
+| unchanged | present | pass |
+| unchanged | absent | **real failure** |
+| changed | absent | inconclusive — retry, do not report red |
+
+`GET /stats` carries it too, which also tells a load run whether its counters
+span a restart.
+
+### PHI
+
+The pre-BIL-2117 individual event carries a whole `CoverageEligibilityResponse`
+in `data`. `AVAILITY_MOCK_WEBHOOK_STORE_BODY` defaults to `summary`: key names,
+ids and sizes, no values — enough to assert the contract, and it keeps bodies out
+of memory and test logs. `full` opts into storing them; `none` keeps only headers
+and size. `Authorization` is always recorded as presence plus scheme, never the
+token.
+
 ## Tunables (env)
 
 | Var | Effect |
@@ -76,6 +146,10 @@ curl -s -X POST localhost:8090/ -H 'Content-Type: text/xml' --data-binary @core-
 | `AVAILITY_MOCK_CLIENT_ID` / `_CLIENT_SECRET` | if set, `/token` rejects other credentials (401) |
 | `AVAILITY_MOCK_TRACK_MEMBERS` | `1` to count `POST /coverages` per memberId → `/stats` surfaces duplicate clearinghouse submits |
 | `AVAILITY_MOCK_SOAP_USERNAME` / `_PASSWORD` | if set, the SOAP WSSE UsernameToken must match or the mock returns a SOAP fault |
+| `AVAILITY_MOCK_WEBHOOK_STORE_BODY` | what a sink record keeps of the body: `summary` (default, key names + ids, no values), `full` (also the parsed body — PHI), `none` (headers and size only) |
+| `AVAILITY_MOCK_WEBHOOK_MAX_SLOTS` | slot cap, LRU-evicted (default `200`) |
+| `AVAILITY_MOCK_WEBHOOK_MAX_PER_SLOT` | records kept per slot; `total` still counts every delivery (default `50`) |
+| `AVAILITY_MOCK_WEBHOOK_SLOT_TTL_S` | idle slot expiry, `0` disables (default `3600`) |
 
 `AVAILITY_MOCK_LATENCY_MS`, `_ERROR_PCT` apply to SOAP too (`_ERROR_PCT` swaps in an
 `AAA*N*` subscriber rejection per transaction set → engine `x12-response-rejected`

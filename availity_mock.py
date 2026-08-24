@@ -41,6 +41,28 @@ SOAP engine (`billing.eligibility.engines.availity-soap`) — one call:
       The 271 body drives the full X12 271 -> FHIR mapping (the heavy CPU path the
       perf run targets). ERROR_PCT swaps in an AAA*N* rejection per set.
 
+WEBHOOK SINK (BIL-2117) — the return leg. Everything above is billing calling the
+clearinghouse; this is billing calling the *consumer* once results are ready. The
+target URL is per request (the CoverageEligibilityRequest identifier
+`http://aidbox.billing.com/eligibility-webhook-url`), so a test names its own
+receiver instead of intercepting anyone's traffic — there is no shared stream:
+
+  POST   {base}/webhook/{slot}?contract=hhax-batch   record a delivery
+                                                     -> 200 accepted / 422 rejected
+  GET    {base}/webhook/{slot}                       read back + boot_id
+  DELETE {base}/webhook/{slot}                       clear the slot
+  PUT    {base}/webhook/{slot}/behavior              {"status":500,"times":2}
+
+`contract=hhax-batch` validates the body the way the real consumer does
+(platform-eligibility-service, POST /eligibility_service/v1/eligibility-bundle-event)
+and answers 422 when it does not fit. Without that check a sink answers 200 to
+anything and reports "delivered" while the consumer is rejecting every call — which
+is precisely how the BIL-2117 payload change went unnoticed.
+
+State is in memory in a single replica, so a pod relocation looks exactly like "no
+webhook arrived". Every read carries `boot_id`: compare it across the test and treat
+a change as inconclusive rather than as a failure.
+
 Pointing the service at this mock is a config change on the payer's ExchangeProfile
 (`credentials.base-url`), NOT something the load client sends per request — the mock
 must be reachable from where the eligibility service runs (the customer cluster),
@@ -81,6 +103,17 @@ Tunables (env):
                                 so duplicates>1 here = a real "≤1 submit per request"
                                 violation. With pending>0, re-polls re-submit by design
                                 (availity-api poll == submit), so >1 is expected.
+  AVAILITY_MOCK_WEBHOOK_STORE_BODY   what a sink record keeps of the delivery body:
+                                "summary" (default) key names + ids, no values;
+                                "full" also the parsed body — the pre-BIL-2117
+                                individual event carries a whole
+                                CoverageEligibilityResponse, so full means PHI in
+                                memory and in test logs; "none" keeps only headers
+                                and size.
+  AVAILITY_MOCK_WEBHOOK_MAX_SLOTS    slot cap, LRU-evicted        (default 200)
+  AVAILITY_MOCK_WEBHOOK_MAX_PER_SLOT records kept per slot; `total` still counts
+                                every delivery                    (default 50)
+  AVAILITY_MOCK_WEBHOOK_SLOT_TTL_S   idle slot expiry, 0 disables  (default 3600)
 """
 
 import json
@@ -89,7 +122,9 @@ import random
 import re
 import threading
 import time
+import uuid
 from collections import Counter
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -109,6 +144,20 @@ _TRACK_MEMBERS = os.getenv("AVAILITY_MOCK_TRACK_MEMBERS", "0") == "1"
 # match or the mock returns a SOAP fault (-> engine fails the whole batch).
 _SOAP_USERNAME = os.getenv("AVAILITY_MOCK_SOAP_USERNAME", "").strip()
 _SOAP_PASSWORD = os.getenv("AVAILITY_MOCK_SOAP_PASSWORD", "").strip()
+# Webhook sink (see the "Webhook sink" section below).
+_WEBHOOK_STORE_BODY = os.getenv("AVAILITY_MOCK_WEBHOOK_STORE_BODY", "summary").strip()
+_WEBHOOK_MAX_SLOTS = int(os.getenv("AVAILITY_MOCK_WEBHOOK_MAX_SLOTS", "200"))
+_WEBHOOK_MAX_PER_SLOT = int(os.getenv("AVAILITY_MOCK_WEBHOOK_MAX_PER_SLOT", "50"))
+_WEBHOOK_SLOT_TTL_S = int(os.getenv("AVAILITY_MOCK_WEBHOOK_SLOT_TTL_S", "3600"))
+
+# Identifies this process. The mock runs as a single replica with in-memory
+# state on GKE Autopilot, which relocates a pod this small regularly — and a
+# relocated pod is indistinguishable from "the webhook never arrived" unless the
+# reader can tell the process changed. A test reads boot_id before it starts and
+# again when it reads results: same id + no delivery is a real failure, changed
+# id + no delivery is inconclusive and must not be reported as a red build.
+_BOOT_ID = uuid.uuid4().hex
+_STARTED_AT = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 # --------------------------------------------------------------------------- #
 # Coverage body template.
@@ -298,6 +347,7 @@ _lock = threading.Lock()
 _counts = Counter()           # token / coverages_post / coverage_get / pending / error / unauthorized
 _member_submits = Counter()   # memberId -> POST /coverages count (only if _TRACK_MEMBERS)
 _retry_rejects = Counter()    # memberId -> code-42 rejections so far (only if _RECOVER_AFTER)
+_slots = {}                   # webhook slot -> {total, records, behavior, touched}
 
 
 def _should_reject_set(sub: dict) -> bool:
@@ -578,6 +628,167 @@ def _build_271_for_270(x12_270: str) -> tuple[str, int, int]:
     return _build_271_interchange(out_sets), len(out_sets), rejected
 
 
+# --------------------------------------------------------------------------- #
+# Webhook sink (BIL-2117).
+#
+# The other end of the eligibility loop. Billing POSTs "the results are ready"
+# to the URL carried on the CoverageEligibilityRequest identifier
+# `http://aidbox.billing.com/eligibility-webhook-url` — per request, so a test
+# names its own receiver rather than intercepting anyone else's traffic:
+#
+#     https://<mock>/webhook/<slot>?contract=hhax-batch
+#
+# The slot is part of the URL the test chose, so concurrent runs never read each
+# other's deliveries and cleanup is per-slot.
+#
+# WHY THE CONTRACT CHECK EXISTS. A sink that records the POST and answers 200 to
+# anything would have stayed green through the exact incident this is built for.
+# BIL-2117 changed the wire format from
+#     {event, timestamp, data: {batch-id, tenant-id}}          (what ships today)
+# to a flat
+#     {event, delivery-id, timestamp, batch-id}                (BIL-2117)
+# dropping the `data` wrapper and `tenant-id`. The consumer types that body as a
+# pydantic model, so FastAPI answered 422; billing classifies every 4xx except
+# 429 as permanent (billing/src/billing/http.clj), so each webhook settled
+# `failed` on attempt 1 with no retry. Delivery kept working from billing's side
+# and the consumer received nothing.
+#
+# So "delivered" has to mean "the consumer accepted it", and the sink has to
+# answer the way the consumer does.
+# --------------------------------------------------------------------------- #
+_SLOT_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+_CONTRACTS = ("hhax-batch",)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _err(loc: list, typ: str, msg: str) -> dict:
+    """A FastAPI/pydantic-shaped validation error, minus `input` (it would echo
+    the rejected body back into the response and the record)."""
+    return {"type": typ, "loc": ["body"] + loc, "msg": msg}
+
+
+def _is_datetime(v) -> bool:
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, (int, float)):
+        return True
+    if not isinstance(v, str):
+        return False
+    try:
+        datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_hhax_batch(body) -> list:
+    """Mirror of EligibilityBatchCompletedEvent in the consumer
+    (platform-eligibility-service `eligibility_service/schemas/eligibility_aidbox.py`),
+    the body type of POST /eligibility_service/v1/eligibility-bundle-event:
+
+        event:     str
+        timestamp: datetime
+        data:      {batch-id: str, tenant-id: str}      # both required
+
+    All three fields are required, so a missing `data` alone is a 422. Returns
+    the list of errors; empty means the consumer would have accepted the body.
+
+    Kept as a hand-rolled check on purpose: this file is stdlib-only so it runs
+    anywhere without a build. The e2e test asserts against the real model."""
+    if not isinstance(body, dict):
+        return [_err([], "model_attributes_type",
+                     "Input should be a valid dictionary or object to extract fields from")]
+    errors = []
+
+    if "event" not in body:
+        errors.append(_err(["event"], "missing", "Field required"))
+    elif not isinstance(body["event"], str):
+        errors.append(_err(["event"], "string_type", "Input should be a valid string"))
+
+    if "timestamp" not in body:
+        errors.append(_err(["timestamp"], "missing", "Field required"))
+    elif not _is_datetime(body["timestamp"]):
+        errors.append(_err(["timestamp"], "datetime_parsing", "Input should be a valid datetime"))
+
+    if "data" not in body:
+        errors.append(_err(["data"], "missing", "Field required"))
+    elif not isinstance(body["data"], dict):
+        errors.append(_err(["data"], "model_attributes_type",
+                           "Input should be a valid dictionary or object to extract fields from"))
+    else:
+        for alias in ("batch-id", "tenant-id"):
+            if alias not in body["data"]:
+                errors.append(_err(["data", alias], "missing", "Field required"))
+            elif not isinstance(body["data"][alias], str):
+                errors.append(_err(["data", alias], "string_type",
+                                   "Input should be a valid string"))
+    return errors
+
+
+def _summarize(body, body_bytes: int) -> dict:
+    """PHI-conscious projection of a delivery body.
+
+    The pre-BIL-2117 individual event puts the whole CoverageEligibilityResponse
+    in `data`, so keeping bodies wholesale is both a PHI question and an OOM risk
+    at a 256Mi limit — and an OOM restart is exactly the state loss the boot_id
+    exists to flag. Key *names* are not PHI and are what a contract assertion
+    needs (`top_level_keys` alone separates the two wire formats), so the default
+    keeps the shape and drops the values."""
+    out = {"body_bytes": body_bytes, "top_level_keys": None, "data_keys": None,
+           "event": None, "delivery_id": None, "request_id": None,
+           "batch_id": None, "tenant_id": None,
+           "data_resource_type": None, "data_id": None}
+    if not isinstance(body, dict):
+        return out
+    out["top_level_keys"] = sorted(body)
+    out["event"] = body.get("event")
+    out["delivery_id"] = body.get("delivery-id")
+    out["request_id"] = body.get("request-id")
+    out["batch_id"] = body.get("batch-id")
+    out["tenant_id"] = body.get("tenant-id")
+    data = body.get("data")
+    if isinstance(data, dict):
+        out["data_keys"] = sorted(data)
+        out["data_resource_type"] = data.get("resourceType")
+        out["data_id"] = data.get("id")
+        # Pre-BIL-2117 nests the ids under `data`; BIL-2117 puts them top level.
+        for alias, key in (("request-id", "request_id"), ("batch-id", "batch_id"),
+                           ("tenant-id", "tenant_id")):
+            if out[key] is None:
+                out[key] = data.get(alias)
+    return out
+
+
+def _touch_slot(slot: str) -> dict:
+    """Slot state, created on demand. Evicts expired slots and, at the cap, the
+    least recently touched one — the sink must stay bounded in memory. Caller
+    holds _lock."""
+    now = time.time()
+    if _WEBHOOK_SLOT_TTL_S > 0:
+        for stale in [k for k, v in _slots.items()
+                      if k != slot and now - v["touched"] > _WEBHOOK_SLOT_TTL_S]:
+            del _slots[stale]
+    st = _slots.get(slot)
+    if st is None:
+        while _slots and len(_slots) >= _WEBHOOK_MAX_SLOTS:
+            del _slots[min(_slots, key=lambda k: _slots[k]["touched"])]
+        st = {"total": 0, "records": [], "behavior": None, "touched": now}
+        _slots[slot] = st
+    st["touched"] = now
+    return st
+
+
+def _behavior_view(st: dict):
+    b = st.get("behavior")
+    if not b:
+        return None
+    return {"status": b["status"], "times": b["times"], "used": b["used"]}
+
+
 class _Handler(BaseHTTPRequestHandler):
     # ----- response helpers -------------------------------------------------
     def _json(self, code: int, obj) -> None:
@@ -609,32 +820,199 @@ class _Handler(BaseHTTPRequestHandler):
             _counts[key] += 1
 
     # ----- routing ----------------------------------------------------------
+    def _hook_route(self, path: str):
+        """`/webhook/{slot}` -> (slot, []); `/webhook/{slot}/behavior` ->
+        (slot, ["behavior"]). None when this is not a sink path."""
+        parts = [p for p in path.split("/") if p]
+        if len(parts) < 2 or parts[0] != "webhook":
+            return None
+        if not _SLOT_RE.fullmatch(parts[1]):
+            return None
+        return parts[1], parts[2:]
+
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/stats":
             self._stats()
             return
+        hook = self._hook_route(path)
+        if hook is not None:
+            slot, tail = hook
+            self._webhook_get(slot) if not tail else self._json(404, {"detail": "not found"})
+            return
         if path.startswith("/coverages/"):
             self._get_coverage(path.rsplit("/", 1)[-1])
             return
-        self._json(200, {"status": "alive"})
+        self._json(200, {"status": "alive", "boot_id": _BOOT_ID})
 
     def do_POST(self):
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path == "/token":
             self._token()
-        elif path == "/coverages":
+            return
+        if path == "/coverages":
             self._post_coverages()
-        else:
-            # availity-soap posts the CORE envelope to base-url root (no path
-            # appended). Route anything XML/SOAP-shaped here regardless of path.
-            ctype = (self.headers.get("Content-Type") or "").lower()
-            body = self._read_raw()
-            if "xml" in ctype or "soap" in ctype or body.lstrip().startswith("<"):
-                self._soap(body)
+            return
+        # Must come before the SOAP fallback below, which claims every remaining
+        # path it can read as XML.
+        hook = self._hook_route(path)
+        if hook is not None:
+            slot, tail = hook
+            if tail:
+                self._json(404, {"detail": "not found"})
             else:
-                self._json(404, {"errors": [{"field": "path",
-                                             "errorMessage": "not found"}]})
+                self._webhook_post(slot, parse_qs(parsed.query))
+            return
+        # availity-soap posts the CORE envelope to base-url root (no path
+        # appended). Route anything XML/SOAP-shaped here regardless of path.
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        body = self._read_raw()
+        if "xml" in ctype or "soap" in ctype or body.lstrip().startswith("<"):
+            self._soap(body)
+        else:
+            self._json(404, {"errors": [{"field": "path",
+                                         "errorMessage": "not found"}]})
+
+    def do_PUT(self):
+        hook = self._hook_route(urlsplit(self.path).path)
+        if hook is None or hook[1] != ["behavior"]:
+            self._json(404, {"detail": "not found"})
+            return
+        self._webhook_behavior(hook[0])
+
+    def do_DELETE(self):
+        hook = self._hook_route(urlsplit(self.path).path)
+        if hook is None or hook[1]:
+            self._json(404, {"detail": "not found"})
+            return
+        self._webhook_delete(hook[0])
+
+    # ----- webhook sink -----------------------------------------------------
+    def _webhook_post(self, slot: str, query: dict):
+        body_bytes = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self._read_raw()
+        try:
+            body = json.loads(raw) if raw.strip() else None
+            parse_ok = True
+        except ValueError:
+            body, parse_ok = None, False
+
+        contract = (query.get("contract") or [""])[-1].strip()
+        if not contract:
+            errors = []
+        elif contract not in _CONTRACTS:
+            # An unknown contract must fail loudly. Degrading to "accept
+            # anything" would hand back a false green on a typo'd param.
+            errors = [_err([], "unknown_contract", f"Unknown contract {contract!r}")]
+        elif not parse_ok:
+            errors = [_err([], "json_invalid", "JSON decode error")]
+        else:
+            errors = _validate_hhax_batch(body)
+
+        with _lock:
+            st = _touch_slot(slot)
+            b = st["behavior"]
+            forced = None
+            if b is not None and (b["times"] == 0 or b["used"] < b["times"]):
+                b["used"] += 1
+                forced = b["status"]
+            status = forced if forced is not None else (422 if errors else 200)
+
+            auth = self.headers.get("Authorization")
+            record = {
+                "seq": st["total"] + 1,
+                "received_at": _now_iso(),
+                "contract": contract or None,
+                # None = nothing was checked. A test that means to verify the
+                # contract asserts this is True, so forgetting ?contract= fails
+                # rather than passing quietly.
+                "contract_ok": None if not contract else not errors,
+                "validation_errors": errors or None,
+                "responded": status,
+                "forced_response": forced is not None,
+                "content_type": self.headers.get("Content-Type"),
+                "idempotency_key": self.headers.get("Idempotency-Key"),
+                # Presence only — the bearer token itself never enters the
+                # record or the test log.
+                "has_authorization": auth is not None,
+                "authorization_scheme": (auth.split(" ")[0] if auth else None),
+            }
+            if _WEBHOOK_STORE_BODY == "none":
+                record["body_bytes"] = body_bytes
+            else:
+                record.update(_summarize(body, body_bytes))
+                if _WEBHOOK_STORE_BODY == "full" and parse_ok:
+                    record["body"] = body
+
+            st["total"] += 1
+            st["records"].append(record)
+            if len(st["records"]) > _WEBHOOK_MAX_PER_SLOT:
+                del st["records"][:-_WEBHOOK_MAX_PER_SLOT]
+            _counts["webhook_received"] += 1
+            if errors:
+                _counts["webhook_rejected"] += 1
+            if forced is not None:
+                _counts["webhook_forced"] += 1
+
+        if status == 422:
+            self._json(422, {"detail": errors})
+        elif 200 <= status <= 299:
+            # Shape the consumer returns on the happy path.
+            self._json(status, {"message": "POST successful", "slot": slot,
+                                "seq": record["seq"]})
+        else:
+            self._json(status, {"detail": f"forced status {status}"})
+
+    def _webhook_get(self, slot: str):
+        with _lock:
+            st = _slots.get(slot)
+            payload = {
+                "boot_id": _BOOT_ID,
+                "started_at": _STARTED_AT,
+                "slot": slot,
+                "exists": st is not None,
+                "total": st["total"] if st else 0,
+                "stored": len(st["records"]) if st else 0,
+                "behavior": _behavior_view(st) if st else None,
+                "deliveries": list(st["records"]) if st else [],
+            }
+        self._json(200, payload)
+
+    def _webhook_delete(self, slot: str):
+        with _lock:
+            cleared = _slots.pop(slot, None) is not None
+        self._json(200, {"boot_id": _BOOT_ID, "slot": slot, "cleared": cleared})
+
+    def _webhook_behavior(self, slot: str):
+        """PUT {"status": 500, "times": 2} — the next `times` deliveries get
+        `status`, then normal handling resumes. `times` 0/absent = until reset.
+        PUT {} resets. Runtime, not env: changing env here means a gitops PR and
+        a rollout, which a test cannot do."""
+        raw = self._read_raw()
+        try:
+            spec = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            self._json(400, {"detail": "body must be JSON"})
+            return
+        if not isinstance(spec, dict):
+            self._json(400, {"detail": "body must be a JSON object"})
+            return
+        if spec:
+            status = spec.get("status")
+            times = spec.get("times", 0)
+            if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
+                self._json(400, {"detail": "status must be an int in [100, 599]"})
+                return
+            if isinstance(times, bool) or not isinstance(times, int) or times < 0:
+                self._json(400, {"detail": "times must be a non-negative int"})
+                return
+        with _lock:
+            st = _touch_slot(slot)
+            st["behavior"] = ({"status": spec["status"], "times": spec.get("times", 0), "used": 0}
+                              if spec else None)
+            view = _behavior_view(st)
+        self._json(200, {"boot_id": _BOOT_ID, "slot": slot, "behavior": view})
 
     # ----- endpoints --------------------------------------------------------
     def _token(self):
@@ -711,6 +1089,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _stats(self):
         with _lock:
             stats = {
+                "boot_id": _BOOT_ID,
+                "started_at": _STARTED_AT,
                 "token_requests": _counts["token"],
                 "coverages_posts": _counts["coverages_post"],
                 "coverage_gets": _counts["coverage_get"],
@@ -721,6 +1101,10 @@ class _Handler(BaseHTTPRequestHandler):
                 "soap_transaction_sets": _counts["soap_sets"],
                 "soap_rejected": _counts["soap_rejected"],
                 "soap_faults": _counts["soap_fault"],
+                "webhooks_received": _counts["webhook_received"],
+                "webhooks_rejected": _counts["webhook_rejected"],
+                "webhooks_forced": _counts["webhook_forced"],
+                "webhook_slots": len(_slots),
             }
             if _TRACK_MEMBERS:
                 dupes = {m: c for m, c in _member_submits.items() if c > 1}
@@ -749,6 +1133,9 @@ def main():
           f"track_members={_TRACK_MEMBERS}")
     print(f"[availity-mock] engines: REST (/token,/coverages) + SOAP (X12 270->271 at /)")
     print(f"[availity-mock] point the payer ExchangeProfile credentials.base-url here")
+    print(f"[availity-mock] webhook sink at http://{_HOST}:{_PORT}/webhook/<slot>"
+          f"?contract=hhax-batch  (store_body={_WEBHOOK_STORE_BODY})")
+    print(f"[availity-mock] boot_id={_BOOT_ID}")
     print(f"[availity-mock] stats at http://{_HOST}:{_PORT}/stats")
     try:
         server.serve_forever()
