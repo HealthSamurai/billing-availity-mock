@@ -6,7 +6,8 @@ FROM python:3.13-slim
 ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY availity_mock.py .
+# One module per simulated role plus their shared knobs; see availity_mock.py.
+COPY *.py .
 
 # Run as a non-root uid (readOnlyRootFilesystem-friendly: the mock writes nothing).
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin mock

@@ -37,6 +37,23 @@ CI (`.github/workflows/build.yml`) builds and pushes to
 > After the first publish, set the GHCR package visibility to **public** (or wire
 > an imagePullSecret in the cluster) so the GitOps cluster can pull it.
 
+## Layout
+
+The mock impersonates **two** systems, one per side of the eligibility loop, and
+the files follow that split rather than the technical layers:
+
+| File | Role |
+|---|---|
+| `availity_mock.py` | entry point: routing, request/response plumbing, `/stats`, startup — the only module that touches a socket |
+| `mock_config.py` | tunables, `boot_id`, the counters `/stats` aggregates |
+| `availity_rest.py` | **role 1a** — Availity over REST: `/token`, `/coverages`, the coverage body |
+| `availity_soap.py` | **role 1b** — Availity over SOAP: X12 270 → 271 in a CORE envelope |
+| `consumer_sink.py` | **role 2b** — the eligibility consumer as a receiver: delivery slots and their endpoints |
+| `consumer_contract.py` | **role 2a** — the consumer's pydantic model, mirrored. Diff this when their schema changes |
+
+Role modules take parsed input and return `(status, body)`, so each reads without
+a server in the way. The two roles share only the process, the port and `/stats`.
+
 ## Deploy
 
 Deployed via Flux from
