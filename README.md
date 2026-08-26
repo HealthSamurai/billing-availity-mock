@@ -37,6 +37,23 @@ CI (`.github/workflows/build.yml`) builds and pushes to
 > After the first publish, set the GHCR package visibility to **public** (or wire
 > an imagePullSecret in the cluster) so the GitOps cluster can pull it.
 
+## Layout
+
+The mock impersonates **two** systems, one per side of the eligibility loop, and
+the files follow that split rather than the technical layers:
+
+| File | Role |
+|---|---|
+| `availity_mock.py` | entry point: routing, request/response plumbing, `/stats`, startup — the only module that touches a socket |
+| `mock_config.py` | tunables, `boot_id`, the counters `/stats` aggregates |
+| `availity_rest.py` | **role 1a** — Availity over REST: `/token`, `/coverages`, the coverage body |
+| `availity_soap.py` | **role 1b** — Availity over SOAP: X12 270 → 271 in a CORE envelope |
+| `consumer_sink.py` | **role 2b** — the eligibility consumer as a receiver: delivery slots and their endpoints |
+| `consumer_contract.py` | **role 2a** — the consumer's pydantic model, mirrored. Diff this when their schema changes |
+
+Role modules take parsed input and return `(status, body)`, so each reads without
+a server in the way. The two roles share only the process, the port and `/stats`.
+
 ## Deploy
 
 Deployed via Flux from
@@ -62,6 +79,89 @@ curl -s localhost:8090/stats       # call counters (REST + SOAP)
 curl -s -X POST localhost:8090/ -H 'Content-Type: text/xml' --data-binary @core-270.xml
 ```
 
+## Webhook sink (BIL-2117)
+
+The return leg. Everything above is billing calling the clearinghouse; this is
+billing calling the **consumer** once results are ready.
+
+The target is per request — the `CoverageEligibilityRequest` identifier
+`http://aidbox.billing.com/eligibility-webhook-url` — so a test names its own
+receiver rather than intercepting anyone's traffic. There is no shared webhook
+stream to subscribe to.
+
+| | |
+|---|---|
+| `POST /webhook/{slot}?contract=hhax-batch` | record a delivery → `200` accepted / `422` rejected |
+| `GET /webhook/{slot}` | read deliveries back, with `boot_id` |
+| `DELETE /webhook/{slot}` | clear the slot |
+
+`{slot}` is any `[A-Za-z0-9._-]` token the test picks, so concurrent runs never
+read each other's deliveries.
+
+### The contract check is the point
+
+`contract=hhax-batch` validates the body exactly as the consumer does —
+`EligibilityBatchCompletedEvent` in platform-eligibility-service, the body type of
+`POST /eligibility_service/v1/eligibility-bundle-event`:
+
+```json
+{"event": "...", "timestamp": "...", "data": {"batch-id": "...", "tenant-id": "..."}}
+```
+
+All three fields are required, so a missing `data` alone is a 422.
+
+Without this, a sink answers 200 to anything and reports "delivered" while the
+consumer rejects every call. That is how the BIL-2117 payload change went
+unnoticed: it flattened the body to `{event, delivery-id, timestamp, batch-id}`,
+the consumer's model rejected it with 422, and billing classifies every 4xx except
+429 as permanent — so each webhook settled `failed` on attempt 1, with no retry,
+under a ticket titled "Guarantee delivery".
+
+The validator is hand-rolled so this file stays stdlib-only. It mirrors the model's
+verdict, not the service's wire format: `EligibilityBatchData` aliases both ids and
+sets no `populate_by_name`, so `batch-id`/`tenant-id` are the only accepted spellings
+and extras are ignored. The 422 body here is the raw pydantic shape; the real service
+rewraps it (`{"errors": [...]}`) via its own `RequestValidationError` handler. billing
+reads only the status code (`http.clj` `classify-status`), so the verdict is what has
+to match — but do not assert on the error body as if it came from the consumer.
+
+### Restarts look like missing webhooks
+
+State is in memory in a single replica and the mock is redeployed often. A restarted
+pod is indistinguishable from "the webhook never arrived" — the same empty slot
+either way, on the one signal the test exists to watch.
+
+So every read carries `boot_id`. Read it before the run and again with the
+results:
+
+| `boot_id` | delivery | meaning |
+|---|---|---|
+| unchanged | present | pass |
+| unchanged | absent | **real failure** |
+| changed | absent | the attempt died with the state — re-deliver, do not report red |
+
+Nothing is persisted here, because it does not have to be: billing keeps the
+delivery row, and its id is deterministic — `webhook-batch-{batch-id}` or
+`webhook-request-{request-id}`. On a changed `boot_id` the caller re-fires that id
+through the `billing.eligibility/webhook-redeliver` RPC and the POST lands in
+seconds. Waiting for billing's own retry instead would cost 5 minutes (`base-delay-ms
+300000`), which is why the mock has to be asked rather than waited on.
+
+Reading a slot also keeps it alive, so the idle sweep never drops a slot a test is
+polling.
+
+`GET /stats` carries `boot_id` too, which also tells a load run whether its counters
+span a restart.
+
+### PHI
+
+The pre-BIL-2117 individual event carries a whole `CoverageEligibilityResponse`
+in `data`. `AVAILITY_MOCK_WEBHOOK_STORE_BODY` defaults to `summary`: key names,
+ids and sizes, no values — enough to assert the contract, and it keeps bodies out
+of memory and test logs. `full` opts into storing them; `none` keeps only headers
+and size. `Authorization` is always recorded as presence plus scheme, never the
+token.
+
 ## Tunables (env)
 
 | Var | Effect |
@@ -76,6 +176,10 @@ curl -s -X POST localhost:8090/ -H 'Content-Type: text/xml' --data-binary @core-
 | `AVAILITY_MOCK_CLIENT_ID` / `_CLIENT_SECRET` | if set, `/token` rejects other credentials (401) |
 | `AVAILITY_MOCK_TRACK_MEMBERS` | `1` to count `POST /coverages` per memberId → `/stats` surfaces duplicate clearinghouse submits |
 | `AVAILITY_MOCK_SOAP_USERNAME` / `_PASSWORD` | if set, the SOAP WSSE UsernameToken must match or the mock returns a SOAP fault |
+| `AVAILITY_MOCK_WEBHOOK_STORE_BODY` | what a sink record keeps of the body: `summary` (default, key names + ids, no values), `full` (also the parsed body — PHI), `none` (headers and size only) |
+| `AVAILITY_MOCK_WEBHOOK_MAX_SLOTS` | slot cap, LRU-evicted (default `200`) |
+| `AVAILITY_MOCK_WEBHOOK_MAX_PER_SLOT` | records kept per slot; `total` still counts every delivery (default `50`) |
+| `AVAILITY_MOCK_WEBHOOK_SLOT_TTL_S` | idle slot expiry, `0` disables (default `3600`) |
 
 `AVAILITY_MOCK_LATENCY_MS`, `_ERROR_PCT` apply to SOAP too (`_ERROR_PCT` swaps in an
 `AAA*N*` subscriber rejection per transaction set → engine `x12-response-rejected`
