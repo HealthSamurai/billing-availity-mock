@@ -1,119 +1,76 @@
 """
-Standalone Availity Coverage API mock for Eligibility load runs.
+Standalone mock for the eligibility round trip — two fake services in one process.
 
-The eligibility engine (`billing.eligibility.engines.availity-api`) is the
-clearinghouse boundary the throughput ADR (`0007-deferred-eligibility-throughput-
-optimization`) cares about: every request costs 1 OAuth + 1 POST + 1 GET against
-Availity. For a load/capacity run we do NOT want to hammer the real Availity (rate
-limits, cost, flakiness, and it would measure *their* throughput, not ours). This
-mock stands in for Availity so the run exercises OUR system — the fan-out deferred
-pipeline, mapping, completion, webhooks — at full speed.
+Eligibility is a loop with billing in the middle, and this file impersonates both
+ends of it:
 
-It mocks BOTH eligibility engines so a load run can exercise whichever channel
-production routes a payer to (SOAP is preferred when available, see
-ADR-0008 — soap-engine-enabled? is true in prod, so RealTime-capable payers
-route to availity-soap, NOT availity-api).
+    billing  ──REST or SOAP──▶  Availity, the clearinghouse        (role 1)
+    billing  ──POST webhook──▶  platform-eligibility-service       (role 2)
 
-REST engine (`billing.eligibility.engines.availity-api`) — three calls:
+Faking both ends means a load or e2e run exercises OUR pipeline — fan-out,
+mapping, completion, delivery — at full speed, without hammering the real Availity
+(rate limits, cost, flakiness, and it would measure *their* throughput, not ours)
+and without a real consumer to receive the results.
 
-  POST {base}/token
-      form: grant_type, client_id, client_secret, scope=hipaa
-      -> 200 {"access_token": "...", "expires_in": 3600}
+The two roles share only the process, the port and /stats. Nothing else couples
+them; keep it that way.
 
-  POST {base}/coverages              (Authorization: Bearer <token>)
-      form: payerId, memberId, providerNpi, patientFirstName, serviceType, ...
-      -> 200 {"id": "<coverage-id>", "status": "Complete"}
+ROLE 1 — Availity, which billing calls out to.
 
-  GET  {base}/coverages/{id}         (Authorization: Bearer <token>)
-      -> 200 <full coverage body>            (mapping -> CoverageEligibilityResponse)
-      or 200 {"status": "In Progress"}       (engine treats as pending -> poll path)
-      or 4xx / {"errors": [...]}              (engine treats as failure)
+  Both engines are mocked, because production picks per payer: SOAP is preferred
+  where available (ADR-0008 — soap-engine-enabled? is true in prod, so
+  RealTime-capable payers route to availity-soap, NOT availity-api).
 
-SOAP engine (`billing.eligibility.engines.availity-soap`) — one call:
+    REST (billing.eligibility.engines.availity-api) — three calls per request:
+      POST {base}/token       -> access_token
+      POST {base}/coverages   -> {"id", "status"}
+      GET  {base}/coverages/{id} -> coverage body | "In Progress" | error
 
-  POST {base}                        (Content-Type: text/xml, CAQH CORE envelope)
-      body: SOAP <Payload><![CDATA[ X12 270 (1..N transaction sets) ]]></Payload>
-      -> 200 SOAP <Payload><![CDATA[ X12 271 (one ST/SE per inbound 270 set) ]]>
-      Each 271 echoes the inbound 270 transaction set's BHT03 into its own BHT03 —
-      this is how the engine matches a 271 back to its request
-      (x12-271/parse-response-x12 keys st->request-id on BHT03). Get this wrong and
-      every response fails with "No response matched this request via TRN".
-      The 271 body drives the full X12 271 -> FHIR mapping (the heavy CPU path the
-      perf run targets). ERROR_PCT swaps in an AAA*N* rejection per set.
+    SOAP (billing.eligibility.engines.availity-soap) — one call, N sets:
+      POST {base}  CAQH CORE envelope wrapping X12 270 -> 271
 
-WEBHOOK SINK (BIL-2117) — the return leg. Everything above is billing calling the
-clearinghouse; this is billing calling the *consumer* once results are ready. The
-target URL is per request (the CoverageEligibilityRequest identifier
-`http://aidbox.billing.com/eligibility-webhook-url`), so a test names its own
-receiver instead of intercepting anyone's traffic — there is no shared stream:
+  Each 271 must echo its inbound 270 set's BHT03 into its own BHT03: that is how
+  the engine matches a response to a request (x12-271/parse-response-x12 keys
+  st->request-id on BHT03). Get it wrong and every response fails with "No
+  response matched this request via TRN". The 271 body then drives the full
+  X12 271 -> FHIR mapping, which is the heavy CPU path a perf run targets.
 
-  POST   {base}/webhook/{slot}?contract=hhax-batch   record a delivery
-                                                     -> 200 accepted / 422 rejected
-  GET    {base}/webhook/{slot}                       read back + boot_id
-  DELETE {base}/webhook/{slot}                       clear the slot
-  PUT    {base}/webhook/{slot}/behavior              {"status":500,"times":2}
+  Why the throughput work cares: the availity-api engine is the clearinghouse
+  boundary in ADR-0007 (deferred-eligibility-throughput-optimization), where every
+  request costs 1 OAuth + 1 POST + 1 GET.
 
-`contract=hhax-batch` validates the body the way the real consumer does
-(platform-eligibility-service, POST /eligibility_service/v1/eligibility-bundle-event)
-and answers 422 when it does not fit. Without that check a sink answers 200 to
-anything and reports "delivered" while the consumer is rejecting every call — which
-is precisely how the BIL-2117 payload change went unnoticed.
+ROLE 2 — the eligibility consumer, which billing POSTs completions to (BIL-2117).
 
-State is in memory in a single replica, so a pod relocation looks exactly like "no
-webhook arrived". Every read carries `boot_id`: compare it across the test and treat
-a change as inconclusive rather than as a failure.
+  The target is per request — the CoverageEligibilityRequest identifier
+  `http://aidbox.billing.com/eligibility-webhook-url` — so a caller names its own
+  receiver and there is no shared stream to intercept:
 
-Pointing the service at this mock is a config change on the payer's ExchangeProfile
-(`credentials.base-url`), NOT something the load client sends per request — the mock
-must be reachable from where the eligibility service runs (the customer cluster),
-which is why it is deployed as a standalone service in HS tooling infra behind a
-public HTTPS endpoint. See README.md.
+      POST   {base}/webhook/{slot}?contract=hhax-batch   record a delivery
+      GET    {base}/webhook/{slot}                       read back + boot_id
+      DELETE {base}/webhook/{slot}                       clear the slot
 
-Stdlib only — no extra dependency — so it runs anywhere: a container (the deployed
-form), locally + ngrok, or a port-forwarded pod.
+  `contract=hhax-batch` answers the way the real consumer does — 422 when the body
+  does not fit EligibilityBatchCompletedEvent. Without that a sink returns 200 to
+  anything and reports "delivered" while the consumer rejects every call, which is
+  exactly how the BIL-2117 payload change went unnoticed.
 
-Run:  python availity_mock.py                      (binds 0.0.0.0:8090 by default)
-Stats: GET http://<host>:8090/stats               (call counts, pending/error, dupes)
+  State is in memory in a single replica, so a restart looks like "no webhook
+  arrived". Every read carries `boot_id`; on a change the caller re-fires through
+  the `billing.eligibility/webhook-redeliver` RPC rather than reporting a failure.
 
-Tunables (env):
-  AVAILITY_MOCK_HOST            bind host                         (default 0.0.0.0)
-  AVAILITY_MOCK_PORT            bind port                         (default 8090)
-  AVAILITY_MOCK_LATENCY_MS      added delay per upstream call     (default 0)
-  AVAILITY_MOCK_LATENCY_JITTER_MS  +/- uniform jitter on latency  (default 0)
-  AVAILITY_MOCK_PENDING_PCT     % of GET /coverages/{id} that return "In Progress"
-                                (exercise the 202/poll-retry path) (default 0)
-  AVAILITY_MOCK_ERROR_PCT       % of submits that return an Availity error (default 0)
-  AVAILITY_MOCK_REJECT_CODE     AAA03 reject reason code emitted for an errored set
-                                (default 79). Set to 42 ("Unable to Respond at Current
-                                Time") to exercise the code-42 transient-retry path
-                                (BIL-2067): the engine re-queues instead of failing.
-  AVAILITY_MOCK_RECOVER_AFTER   N>0 makes the mock reject a member's first N submits
-                                (with REJECT_CODE) then succeed, so a code-42 retry
-                                actually recovers instead of only exhausting. Keyed by
-                                memberId. 0 = disabled (use ERROR_PCT instead). (default 0)
-  AVAILITY_MOCK_TEMPLATE        path to a JSON coverage body to return instead of the
-                                built-in one (e.g. the billing repo's
-                                fixtures/availity-response-sample.json)
-  AVAILITY_MOCK_CLIENT_ID       if set, /token rejects other client_ids (401)
-  AVAILITY_MOCK_CLIENT_SECRET   if set, /token rejects other client_secrets (401)
-  AVAILITY_MOCK_TRACK_MEMBERS   "1" to count POST /coverages per memberId so duplicate
-                                clearinghouse submits are visible at /stats. Off by
-                                default — at 1M distinct members the map costs memory.
-                                With PENDING_PCT=0 each request hits POST exactly once,
-                                so duplicates>1 here = a real "≤1 submit per request"
-                                violation. With pending>0, re-polls re-submit by design
-                                (availity-api poll == submit), so >1 is expected.
-  AVAILITY_MOCK_WEBHOOK_STORE_BODY   what a sink record keeps of the delivery body:
-                                "summary" (default) key names + ids, no values;
-                                "full" also the parsed body — the pre-BIL-2117
-                                individual event carries a whole
-                                CoverageEligibilityResponse, so full means PHI in
-                                memory and in test logs; "none" keeps only headers
-                                and size.
-  AVAILITY_MOCK_WEBHOOK_MAX_SLOTS    slot cap, LRU-evicted        (default 200)
-  AVAILITY_MOCK_WEBHOOK_MAX_PER_SLOT records kept per slot; `total` still counts
-                                every delivery                    (default 50)
-  AVAILITY_MOCK_WEBHOOK_SLOT_TTL_S   idle slot expiry, 0 disables  (default 3600)
+Pointing the service at role 1 is a config change on the payer's ExchangeProfile
+(`credentials.base-url`), NOT something a load client sends per request — so the
+mock must be reachable from where the eligibility service runs (the customer
+cluster). Hence: deployed as a standalone service in HS tooling infra behind a
+public HTTPS endpoint.
+
+Stdlib only, so it runs anywhere without a build: a container (the deployed form),
+locally + ngrok, or a port-forwarded pod. Needs Python 3.10+.
+
+Endpoints with curl examples, and every AVAILITY_MOCK_* tunable: see README.md.
+
+Run:   python availity_mock.py                 (binds 0.0.0.0:8090 by default)
+Stats: GET http://<host>:8090/stats            (counters, boot_id, dupes)
 """
 
 import json
@@ -128,12 +85,23 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+# Tunables. Effects and defaults are tabulated in README.md — here, only what a
+# variable's name does not already say. Grouped by which role it steers.
+
+# Both roles.
 _HOST = os.getenv("AVAILITY_MOCK_HOST", "0.0.0.0")
 _PORT = int(os.getenv("AVAILITY_MOCK_PORT", "8090"))
+
+# Role 1 — Availity.
 _LATENCY_MS = float(os.getenv("AVAILITY_MOCK_LATENCY_MS", "0"))
 _LATENCY_JITTER_MS = float(os.getenv("AVAILITY_MOCK_LATENCY_JITTER_MS", "0"))
+# REST-only: SOAP is synchronous real-time, the engine never polls it.
 _PENDING_PCT = float(os.getenv("AVAILITY_MOCK_PENDING_PCT", "0"))
 _ERROR_PCT = float(os.getenv("AVAILITY_MOCK_ERROR_PCT", "0"))
+# AAA03 reason on an errored SOAP set. 42 ("Unable to Respond at Current Time") is
+# the transient condition the engine auto-retries (BIL-2067) instead of failing;
+# RECOVER_AFTER>0 then lets a member succeed after N rejects, so a retry actually
+# recovers rather than only exhausting. SOAP/X12 only — REST errors carry no code.
 _REJECT_CODE = os.getenv("AVAILITY_MOCK_REJECT_CODE", "79").strip()
 _RECOVER_AFTER = int(os.getenv("AVAILITY_MOCK_RECOVER_AFTER", "0"))
 _TEMPLATE_PATH = os.getenv("AVAILITY_MOCK_TEMPLATE", "").strip()
@@ -144,18 +112,29 @@ _TRACK_MEMBERS = os.getenv("AVAILITY_MOCK_TRACK_MEMBERS", "0") == "1"
 # match or the mock returns a SOAP fault (-> engine fails the whole batch).
 _SOAP_USERNAME = os.getenv("AVAILITY_MOCK_SOAP_USERNAME", "").strip()
 _SOAP_PASSWORD = os.getenv("AVAILITY_MOCK_SOAP_PASSWORD", "").strip()
-# Webhook sink (see the "Webhook sink" section below).
+# Role 2 — the eligibility consumer. STORE_BODY defaults to "summary" because the
+# pre-BIL-2117 individual event carries a whole CoverageEligibilityResponse: "full"
+# means PHI in memory and in test logs. The caps keep a long-lived shared deployment
+# bounded.
 _WEBHOOK_STORE_BODY = os.getenv("AVAILITY_MOCK_WEBHOOK_STORE_BODY", "summary").strip()
 _WEBHOOK_MAX_SLOTS = int(os.getenv("AVAILITY_MOCK_WEBHOOK_MAX_SLOTS", "200"))
 _WEBHOOK_MAX_PER_SLOT = int(os.getenv("AVAILITY_MOCK_WEBHOOK_MAX_PER_SLOT", "50"))
 _WEBHOOK_SLOT_TTL_S = int(os.getenv("AVAILITY_MOCK_WEBHOOK_SLOT_TTL_S", "3600"))
 
 # Identifies this process. The mock runs as a single replica with in-memory
-# state on GKE Autopilot, which relocates a pod this small regularly — and a
-# relocated pod is indistinguishable from "the webhook never arrived" unless the
-# reader can tell the process changed. A test reads boot_id before it starts and
-# again when it reads results: same id + no delivery is a real failure, changed
-# id + no delivery is inconclusive and must not be reported as a red build.
+# state, and it is redeployed often — a restart is indistinguishable from "the
+# webhook never arrived" unless the reader can tell the process changed. A test
+# reads boot_id before it starts and again when it reads results: same id + no
+# delivery is a real failure, changed id + no delivery means the attempt was
+# lost with the state.
+#
+# A lost attempt does NOT have to end the test. billing keeps the delivery row
+# and its id is deterministic (`webhook-batch-<batch-id>` /
+# `webhook-request-<request-id>`), so the caller re-triggers with the
+# `billing.eligibility/webhook-redeliver` RPC and gets a fresh POST in seconds —
+# billing's own retry would otherwise be 5 minutes out. Nothing is persisted
+# here on purpose: the redelivery path is cheaper than a volume, and it exercises
+# the delivery code again instead of trusting a stale record.
 _BOOT_ID = uuid.uuid4().hex
 _STARTED_AT = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -347,7 +326,7 @@ _lock = threading.Lock()
 _counts = Counter()           # token / coverages_post / coverage_get / pending / error / unauthorized
 _member_submits = Counter()   # memberId -> POST /coverages count (only if _TRACK_MEMBERS)
 _retry_rejects = Counter()    # memberId -> code-42 rejections so far (only if _RECOVER_AFTER)
-_slots = {}                   # webhook slot -> {total, records, behavior, touched}
+_slots = {}                   # webhook slot -> {total, records, touched}
 
 
 def _should_reject_set(sub: dict) -> bool:
@@ -776,17 +755,10 @@ def _touch_slot(slot: str) -> dict:
     if st is None:
         while _slots and len(_slots) >= _WEBHOOK_MAX_SLOTS:
             del _slots[min(_slots, key=lambda k: _slots[k]["touched"])]
-        st = {"total": 0, "records": [], "behavior": None, "touched": now}
+        st = {"total": 0, "records": [], "touched": now}
         _slots[slot] = st
     st["touched"] = now
     return st
-
-
-def _behavior_view(st: dict):
-    b = st.get("behavior")
-    if not b:
-        return None
-    return {"status": b["status"], "times": b["times"], "used": b["used"]}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -821,8 +793,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ----- routing ----------------------------------------------------------
     def _hook_route(self, path: str):
-        """`/webhook/{slot}` -> (slot, []); `/webhook/{slot}/behavior` ->
-        (slot, ["behavior"]). None when this is not a sink path."""
+        """`/webhook/{slot}` -> (slot, []). None when this is not a sink path;
+        a non-empty tail is the caller's problem (404)."""
         parts = [p for p in path.split("/") if p]
         if len(parts) < 2 or parts[0] != "webhook":
             return None
@@ -874,13 +846,6 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(404, {"errors": [{"field": "path",
                                          "errorMessage": "not found"}]})
 
-    def do_PUT(self):
-        hook = self._hook_route(urlsplit(self.path).path)
-        if hook is None or hook[1] != ["behavior"]:
-            self._json(404, {"detail": "not found"})
-            return
-        self._webhook_behavior(hook[0])
-
     def do_DELETE(self):
         hook = self._hook_route(urlsplit(self.path).path)
         if hook is None or hook[1]:
@@ -910,15 +875,10 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             errors = _validate_hhax_batch(body)
 
+        status = 422 if errors else 200
+
         with _lock:
             st = _touch_slot(slot)
-            b = st["behavior"]
-            forced = None
-            if b is not None and (b["times"] == 0 or b["used"] < b["times"]):
-                b["used"] += 1
-                forced = b["status"]
-            status = forced if forced is not None else (422 if errors else 200)
-
             auth = self.headers.get("Authorization")
             record = {
                 "seq": st["total"] + 1,
@@ -930,7 +890,6 @@ class _Handler(BaseHTTPRequestHandler):
                 "contract_ok": None if not contract else not errors,
                 "validation_errors": errors or None,
                 "responded": status,
-                "forced_response": forced is not None,
                 "content_type": self.headers.get("Content-Type"),
                 "idempotency_key": self.headers.get("Idempotency-Key"),
                 # Presence only — the bearer token itself never enters the
@@ -947,26 +906,33 @@ class _Handler(BaseHTTPRequestHandler):
 
             st["total"] += 1
             st["records"].append(record)
-            if len(st["records"]) > _WEBHOOK_MAX_PER_SLOT:
+            # `del records[:-0]` is a no-op, so a 0 cap has to be spelled out —
+            # otherwise "keep nothing" silently becomes "keep everything".
+            if _WEBHOOK_MAX_PER_SLOT <= 0:
+                st["records"].clear()
+            elif len(st["records"]) > _WEBHOOK_MAX_PER_SLOT:
                 del st["records"][:-_WEBHOOK_MAX_PER_SLOT]
             _counts["webhook_received"] += 1
             if errors:
                 _counts["webhook_rejected"] += 1
-            if forced is not None:
-                _counts["webhook_forced"] += 1
 
-        if status == 422:
+        if errors:
             self._json(422, {"detail": errors})
-        elif 200 <= status <= 299:
-            # Shape the consumer returns on the happy path.
-            self._json(status, {"message": "POST successful", "slot": slot,
-                                "seq": record["seq"]})
         else:
-            self._json(status, {"detail": f"forced status {status}"})
+            # Shape the consumer returns on the happy path.
+            self._json(200, {"message": "POST successful", "slot": slot,
+                             "seq": record["seq"]})
 
     def _webhook_get(self, slot: str):
         with _lock:
             st = _slots.get(slot)
+            # A read is proof the slot is still in use. Without this the idle
+            # sweep in _touch_slot can drop a slot a test is polling, and the
+            # empty slot that comes back is indistinguishable from "the webhook
+            # never arrived" — on an unchanged boot_id, which reads as a real
+            # failure.
+            if st is not None:
+                st["touched"] = time.time()
             payload = {
                 "boot_id": _BOOT_ID,
                 "started_at": _STARTED_AT,
@@ -974,7 +940,6 @@ class _Handler(BaseHTTPRequestHandler):
                 "exists": st is not None,
                 "total": st["total"] if st else 0,
                 "stored": len(st["records"]) if st else 0,
-                "behavior": _behavior_view(st) if st else None,
                 "deliveries": list(st["records"]) if st else [],
             }
         self._json(200, payload)
@@ -983,36 +948,6 @@ class _Handler(BaseHTTPRequestHandler):
         with _lock:
             cleared = _slots.pop(slot, None) is not None
         self._json(200, {"boot_id": _BOOT_ID, "slot": slot, "cleared": cleared})
-
-    def _webhook_behavior(self, slot: str):
-        """PUT {"status": 500, "times": 2} — the next `times` deliveries get
-        `status`, then normal handling resumes. `times` 0/absent = until reset.
-        PUT {} resets. Runtime, not env: changing env here means a gitops PR and
-        a rollout, which a test cannot do."""
-        raw = self._read_raw()
-        try:
-            spec = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            self._json(400, {"detail": "body must be JSON"})
-            return
-        if not isinstance(spec, dict):
-            self._json(400, {"detail": "body must be a JSON object"})
-            return
-        if spec:
-            status = spec.get("status")
-            times = spec.get("times", 0)
-            if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
-                self._json(400, {"detail": "status must be an int in [100, 599]"})
-                return
-            if isinstance(times, bool) or not isinstance(times, int) or times < 0:
-                self._json(400, {"detail": "times must be a non-negative int"})
-                return
-        with _lock:
-            st = _touch_slot(slot)
-            st["behavior"] = ({"status": spec["status"], "times": spec.get("times", 0), "used": 0}
-                              if spec else None)
-            view = _behavior_view(st)
-        self._json(200, {"boot_id": _BOOT_ID, "slot": slot, "behavior": view})
 
     # ----- endpoints --------------------------------------------------------
     def _token(self):
@@ -1103,7 +1038,6 @@ class _Handler(BaseHTTPRequestHandler):
                 "soap_faults": _counts["soap_fault"],
                 "webhooks_received": _counts["webhook_received"],
                 "webhooks_rejected": _counts["webhook_rejected"],
-                "webhooks_forced": _counts["webhook_forced"],
                 "webhook_slots": len(_slots),
             }
             if _TRACK_MEMBERS:
