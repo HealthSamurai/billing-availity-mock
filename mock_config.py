@@ -3,7 +3,7 @@
 Everything here is read by both roles (see availity_mock.py for what those are),
 or is a helper that does nothing but read a tunable. Role-specific state lives
 with its role: coverage tracking in availity_rest, code-42 bookkeeping in
-availity_soap, delivery slots in consumer_sink.
+availity_soap, delivery slots in ent_webhook_receiver.
 """
 
 import os
@@ -41,7 +41,7 @@ _TRACK_MEMBERS = os.getenv("AVAILITY_MOCK_TRACK_MEMBERS", "0") == "1"
 # match or the mock returns a SOAP fault (-> engine fails the whole batch).
 _SOAP_USERNAME = os.getenv("AVAILITY_MOCK_SOAP_USERNAME", "").strip()
 _SOAP_PASSWORD = os.getenv("AVAILITY_MOCK_SOAP_PASSWORD", "").strip()
-# Role 2 — the eligibility consumer. STORE_BODY defaults to "summary" because the
+# Role 2 — Eligibility ENT (webhook receiver). STORE_BODY defaults to "summary" because the
 # pre-BIL-2117 individual event carries a whole CoverageEligibilityResponse: "full"
 # means PHI in memory and in test logs. The caps keep a long-lived shared deployment
 # bounded.

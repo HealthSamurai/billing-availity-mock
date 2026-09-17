@@ -1,3 +1,22 @@
+# Main flow
+
+Systems in the flow:
+
+- **Eligibility ENT (Enterprise)** — the client-facing interface plus its backend
+  (platform-eligibility-service). It calls our **Billing Eligibility Engine** and
+  receives a webhook when results are ready.
+- **Billing Eligibility Engine** — processes the request and sends eligibility
+  requests to a **Clearing House** (two of them: **Availity** and **Innovalon**).
+
+This service started as an Availity mock, since every real Availity request costs
+money. It now also mocks **Eligibility ENT's** webhook receiver, so an e2e run
+checks the whole loop:
+
+| Role | Mocked system | What is mocked |
+|---|---|---|
+| 1 | Clearing House — **Availity** | REST + SOAP, billing → Availity (Innovalon is not mocked) |
+| 2 | **Eligibility ENT mock (webhook receiver)** | only ENT's receiving end, billing → ENT webhook. Requests into billing still come from the test |
+
 # billing-availity-mock
 
 Standalone mock of the **Availity Coverage API**, used to stand in for the real
@@ -48,8 +67,8 @@ the files follow that split rather than the technical layers:
 | `mock_config.py` | tunables, `boot_id`, the counters `/stats` aggregates |
 | `availity_rest.py` | **role 1a** — Availity over REST: `/token`, `/coverages`, the coverage body |
 | `availity_soap.py` | **role 1b** — Availity over SOAP: X12 270 → 271 in a CORE envelope |
-| `consumer_sink.py` | **role 2b** — the eligibility consumer as a receiver: delivery slots and their endpoints |
-| `consumer_contract.py` | **role 2a** — the consumer's pydantic model, mirrored. Diff this when their schema changes |
+| `ent_webhook_receiver.py` | **role 2b** — Eligibility ENT mock (webhook receiver): delivery slots and their endpoints |
+| `ent_webhook_contract.py` | **role 2a** — ENT's pydantic webhook model, mirrored. Diff this when their schema changes |
 
 Role modules take parsed input and return `(status, body)`, so each reads without
 a server in the way. The two roles share only the process, the port and `/stats`.
@@ -79,10 +98,10 @@ curl -s localhost:8090/stats       # call counters (REST + SOAP)
 curl -s -X POST localhost:8090/ -H 'Content-Type: text/xml' --data-binary @core-270.xml
 ```
 
-## Webhook sink (BIL-2117)
+## Eligibility ENT mock — webhook receiver (BIL-2117)
 
 The return leg. Everything above is billing calling the clearinghouse; this is
-billing calling the **consumer** once results are ready.
+billing calling **Eligibility ENT** once results are ready.
 
 The target is per request — the `CoverageEligibilityRequest` identifier
 `http://aidbox.billing.com/eligibility-webhook-url` — so a test names its own
@@ -100,7 +119,7 @@ read each other's deliveries.
 
 ### The contract check is the point
 
-`contract=hhax-batch` validates the body exactly as the consumer does —
+`contract=hhax-batch` validates the body exactly as ENT does —
 `EligibilityBatchCompletedEvent` in platform-eligibility-service, the body type of
 `POST /eligibility_service/v1/eligibility-bundle-event`:
 
@@ -110,10 +129,10 @@ read each other's deliveries.
 
 All three fields are required, so a missing `data` alone is a 422.
 
-Without this, a sink answers 200 to anything and reports "delivered" while the
-consumer rejects every call. That is how the BIL-2117 payload change went
+Without this, a receiver answers 200 to anything and reports "delivered" while
+ENT rejects every call. That is how the BIL-2117 payload change went
 unnoticed: it flattened the body to `{event, delivery-id, timestamp, batch-id}`,
-the consumer's model rejected it with 422, and billing classifies every 4xx except
+ENT's model rejected it with 422, and billing classifies every 4xx except
 429 as permanent — so each webhook settled `failed` on attempt 1, with no retry,
 under a ticket titled "Guarantee delivery".
 
@@ -123,7 +142,7 @@ sets no `populate_by_name`, so `batch-id`/`tenant-id` are the only accepted spel
 and extras are ignored. The 422 body here is the raw pydantic shape; the real service
 rewraps it (`{"errors": [...]}`) via its own `RequestValidationError` handler. billing
 reads only the status code (`http.clj` `classify-status`), so the verdict is what has
-to match — but do not assert on the error body as if it came from the consumer.
+to match — but do not assert on the error body as if it came from ENT.
 
 ### Restarts look like missing webhooks
 
@@ -176,7 +195,7 @@ token.
 | `AVAILITY_MOCK_CLIENT_ID` / `_CLIENT_SECRET` | if set, `/token` rejects other credentials (401) |
 | `AVAILITY_MOCK_TRACK_MEMBERS` | `1` to count `POST /coverages` per memberId → `/stats` surfaces duplicate clearinghouse submits |
 | `AVAILITY_MOCK_SOAP_USERNAME` / `_PASSWORD` | if set, the SOAP WSSE UsernameToken must match or the mock returns a SOAP fault |
-| `AVAILITY_MOCK_WEBHOOK_STORE_BODY` | what a sink record keeps of the body: `summary` (default, key names + ids, no values), `full` (also the parsed body — PHI), `none` (headers and size only) |
+| `AVAILITY_MOCK_WEBHOOK_STORE_BODY` | what a webhook record keeps of the body: `summary` (default, key names + ids, no values), `full` (also the parsed body — PHI), `none` (headers and size only) |
 | `AVAILITY_MOCK_WEBHOOK_MAX_SLOTS` | slot cap, LRU-evicted (default `200`) |
 | `AVAILITY_MOCK_WEBHOOK_MAX_PER_SLOT` | records kept per slot; `total` still counts every delivery (default `50`) |
 | `AVAILITY_MOCK_WEBHOOK_SLOT_TTL_S` | idle slot expiry, `0` disables (default `3600`) |

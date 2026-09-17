@@ -1,4 +1,4 @@
-"""Role 2b — the eligibility consumer as a receiver (BIL-2117).
+"""Role 2b — Eligibility ENT mock (webhook receiver) (BIL-2117).
 
 The other end of the eligibility loop. Billing POSTs "the results are ready"
 to the URL carried on the CoverageEligibilityRequest identifier
@@ -10,20 +10,20 @@ names its own receiver rather than intercepting anyone else's traffic:
 The slot is part of the URL the test chose, so concurrent runs never read each
 other's deliveries and cleanup is per-slot.
 
-WHY THE CONTRACT CHECK EXISTS. A sink that records the POST and answers 200 to
+WHY THE CONTRACT CHECK EXISTS. A receiver that records the POST and answers 200 to
 anything would have stayed green through the exact incident this is built for.
 BIL-2117 changed the wire format from
     {event, timestamp, data: {batch-id, tenant-id}}          (what ships today)
 to a flat
     {event, delivery-id, timestamp, batch-id}                (BIL-2117)
-dropping the `data` wrapper and `tenant-id`. The consumer types that body as a
+dropping the `data` wrapper and `tenant-id`. ENT types that body as a
 pydantic model, so FastAPI answered 422; billing classifies every 4xx except
 429 as permanent (billing/src/billing/http.clj), so each webhook settled
 `failed` on attempt 1 with no retry. Delivery kept working from billing's side
-and the consumer received nothing.
+and ENT received nothing.
 
-So "delivered" has to mean "the consumer accepted it", and the sink has to
-answer the way the consumer does.
+So "delivered" has to mean "ENT accepted it", and the receiver has to
+answer the way ENT does.
 
 Handlers return (status, body); availity_mock owns the socket.
 """
@@ -33,7 +33,7 @@ import re
 import time
 from datetime import datetime, timezone
 
-import consumer_contract
+import ent_webhook_contract
 from mock_config import (_BOOT_ID, _STARTED_AT, _WEBHOOK_MAX_PER_SLOT,
                          _WEBHOOK_MAX_SLOTS, _WEBHOOK_SLOT_TTL_S,
                          _WEBHOOK_STORE_BODY, _counts, _lock)
@@ -86,7 +86,7 @@ def _summarize(body, body_bytes: int) -> dict:
 
 def _touch_slot(slot: str) -> dict:
     """Slot state, created on demand. Evicts expired slots and, at the cap, the
-    least recently touched one — the sink must stay bounded in memory. Caller
+    least recently touched one — the receiver must stay bounded in memory. Caller
     holds _lock."""
     now = time.time()
     if _WEBHOOK_SLOT_TTL_S > 0:
@@ -105,7 +105,7 @@ def _touch_slot(slot: str) -> dict:
 
 
 def route(path: str):
-    """`/webhook/{slot}` -> (slot, []). None when this is not a sink path;
+    """`/webhook/{slot}` -> (slot, []). None when this is not a webhook path;
     a non-empty tail is the caller's problem (404)."""
     parts = [p for p in path.split("/") if p]
     if len(parts) < 2 or parts[0] != "webhook":
@@ -124,7 +124,7 @@ def handle_post(slot: str, query: dict, headers, raw: str):
         body, parse_ok = None, False
 
     contract = (query.get("contract") or [""])[-1].strip()
-    errors = consumer_contract.validate(contract, body, parse_ok) if contract else []
+    errors = ent_webhook_contract.validate(contract, body, parse_ok) if contract else []
     status = 422 if errors else 200
 
     with _lock:
@@ -168,7 +168,7 @@ def handle_post(slot: str, query: dict, headers, raw: str):
 
     if errors:
         return 422, {"detail": errors}
-    # Shape the consumer returns on the happy path.
+    # Shape ENT returns on the happy path.
     return 200, {"message": "POST successful", "slot": slot, "seq": record["seq"]}
 
 

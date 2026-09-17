@@ -1,4 +1,4 @@
-"""Role 2a — the consumer's request model, mirrored.
+"""Role 2a — Eligibility ENT's webhook request model, mirrored.
 
 This is the one file that has to track platform-eligibility-service. It mirrors
 `EligibilityBatchCompletedEvent` in
@@ -19,7 +19,7 @@ errors as `{"errors": [...]}` through its own RequestValidationError handler,
 while what comes back from here is the raw pydantic shape. billing reads only the
 status code (`http.clj` classify-status), so the verdict is what must match.
 
-When the consumer's schema changes, this is the file to diff.
+When ENT's schema changes, this is the file to diff.
 """
 
 from datetime import datetime
@@ -47,7 +47,7 @@ def _is_datetime(v) -> bool:
 
 
 def _validate_hhax_batch(body) -> list:
-    """Mirror of EligibilityBatchCompletedEvent in the consumer
+    """Mirror of EligibilityBatchCompletedEvent in Eligibility ENT
     (platform-eligibility-service `eligibility_service/schemas/eligibility_aidbox.py`),
     the body type of POST /eligibility_service/v1/eligibility-bundle-event:
 
@@ -56,7 +56,7 @@ def _validate_hhax_batch(body) -> list:
         data:      {batch-id: str, tenant-id: str}      # both required
 
     All three fields are required, so a missing `data` alone is a 422. Returns
-    the list of errors; empty means the consumer would have accepted the body.
+    the list of errors; empty means ENT would have accepted the body.
 
     Kept as a hand-rolled check on purpose: this file is stdlib-only so it runs
     anywhere without a build. The e2e test asserts against the real model."""
@@ -92,7 +92,7 @@ def _validate_hhax_batch(body) -> list:
 
 
 def validate(contract: str, body, parse_ok: bool) -> list:
-    """Errors the consumer would have raised; empty means it would have accepted.
+    """Errors ENT would have raised; empty means it would have accepted.
 
     An unknown contract fails loudly rather than degrading to "accept anything" —
     a typo'd ?contract= must not hand back a false green.

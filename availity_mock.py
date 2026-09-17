@@ -4,13 +4,13 @@ Standalone mock for the eligibility round trip — two fake services in one proc
 Eligibility is a loop with billing in the middle, and this file impersonates both
 ends of it:
 
-    billing  ──REST or SOAP──▶  Availity, the clearinghouse        (role 1)
-    billing  ──POST webhook──▶  platform-eligibility-service       (role 2)
+    billing  ──REST or SOAP──▶  Availity, the clearinghouse                      (role 1)
+    billing  ──POST webhook──▶  Eligibility ENT (platform-eligibility-service)   (role 2)
 
 Faking both ends means a load or e2e run exercises OUR pipeline — fan-out,
 mapping, completion, delivery — at full speed, without hammering the real Availity
 (rate limits, cost, flakiness, and it would measure *their* throughput, not ours)
-and without a real consumer to receive the results.
+and without a real Eligibility ENT to receive the results.
 
 The two roles share only the process, the port and /stats. Nothing else couples
 them; keep it that way.
@@ -39,7 +39,9 @@ ROLE 1 — Availity, which billing calls out to.
   boundary in ADR-0007 (deferred-eligibility-throughput-optimization), where every
   request costs 1 OAuth + 1 POST + 1 GET.
 
-ROLE 2 — the eligibility consumer, which billing POSTs completions to (BIL-2117).
+ROLE 2 — Eligibility ENT mock (webhook receiver), which billing POSTs completions
+to (BIL-2117). Only ENT's receiving end is mocked: the requests into billing still
+come from the test, not from this file.
 
   The target is per request — the CoverageEligibilityRequest identifier
   `http://aidbox.billing.com/eligibility-webhook-url` — so a caller names its own
@@ -49,9 +51,9 @@ ROLE 2 — the eligibility consumer, which billing POSTs completions to (BIL-211
       GET    {base}/webhook/{slot}                       read back + boot_id
       DELETE {base}/webhook/{slot}                       clear the slot
 
-  `contract=hhax-batch` answers the way the real consumer does — 422 when the body
-  does not fit EligibilityBatchCompletedEvent. Without that a sink returns 200 to
-  anything and reports "delivered" while the consumer rejects every call, which is
+  `contract=hhax-batch` answers the way the real ENT does — 422 when the body
+  does not fit EligibilityBatchCompletedEvent. Without that a receiver returns 200 to
+  anything and reports "delivered" while ENT rejects every call, which is
   exactly how the BIL-2117 payload change went unnoticed.
 
   State is in memory in a single replica, so a restart looks like "no webhook
@@ -72,8 +74,8 @@ LAYOUT. One module per role, plus the knobs they share:
     mock_config.py        tunables, boot_id, the counters /stats aggregates
     availity_rest.py      role 1a — /token, /coverages, the coverage body
     availity_soap.py      role 1b — X12 270 -> 271 in a CORE envelope
-    consumer_sink.py      role 2b — delivery slots and their endpoints
-    consumer_contract.py  role 2a — the consumer's model, mirrored
+    ent_webhook_receiver.py  role 2b — delivery slots and their endpoints
+    ent_webhook_contract.py  role 2a — ENT's webhook model, mirrored
 
 This file is the only one that touches a socket: it owns routing, the request and
 response plumbing, /stats and startup. Role modules take parsed input and return
@@ -91,7 +93,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import availity_rest
 import availity_soap
-import consumer_sink
+import ent_webhook_receiver
 from mock_config import (_BOOT_ID, _HOST, _LATENCY_JITTER_MS, _LATENCY_MS,
                          _PENDING_PCT, _PORT, _RECOVER_AFTER, _REJECT_CODE,
                          _STARTED_AT, _TEMPLATE_PATH, _TRACK_MEMBERS,
@@ -109,7 +111,7 @@ def _stats() -> dict:
         # Both roles can reject a caller, so this one is not either role's.
         stats["unauthorized"] = _counts["unauthorized"]
         stats.update(availity_soap.stats_fragment())
-        stats.update(consumer_sink.stats_fragment())
+        stats.update(ent_webhook_receiver.stats_fragment())
     return stats
 
 
@@ -145,11 +147,11 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/stats":
             self._json(200, _stats())
             return
-        hook = consumer_sink.route(path)
+        hook = ent_webhook_receiver.route(path)
         if hook is not None:
             slot, tail = hook
             self._json(404, _NOT_FOUND) if tail else \
-                self._json(*consumer_sink.handle_get(slot))
+                self._json(*ent_webhook_receiver.handle_get(slot))
             return
         if path.startswith("/coverages/"):
             self._json(*availity_rest.handle_get_coverage(path.rsplit("/", 1)[-1]))
@@ -167,13 +169,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         # Must come before the SOAP fallback below, which claims every remaining
         # path it can read as XML.
-        hook = consumer_sink.route(path)
+        hook = ent_webhook_receiver.route(path)
         if hook is not None:
             slot, tail = hook
             if tail:
                 self._json(404, _NOT_FOUND)
             else:
-                self._json(*consumer_sink.handle_post(
+                self._json(*ent_webhook_receiver.handle_post(
                     slot, parse_qs(parsed.query), self.headers, self._read_raw()))
             return
         # availity-soap posts the CORE envelope to base-url root (no path
@@ -187,11 +189,11 @@ class _Handler(BaseHTTPRequestHandler):
                                          "errorMessage": "not found"}]})
 
     def do_DELETE(self):
-        hook = consumer_sink.route(urlsplit(self.path).path)
+        hook = ent_webhook_receiver.route(urlsplit(self.path).path)
         if hook is None or hook[1]:
             self._json(404, _NOT_FOUND)
             return
-        self._json(*consumer_sink.handle_delete(hook[0]))
+        self._json(*ent_webhook_receiver.handle_delete(hook[0]))
 
     def log_message(self, *_args):  # silence per-request stderr noise
         pass
@@ -207,7 +209,7 @@ def main():
           f"track_members={_TRACK_MEMBERS}")
     print(f"[availity-mock] role 1 (Availity): REST (/token,/coverages) + SOAP (X12 270->271 at /)")
     print(f"[availity-mock] point the payer ExchangeProfile credentials.base-url here")
-    print(f"[availity-mock] role 2 (consumer): webhook sink at "
+    print(f"[availity-mock] role 2 (Eligibility ENT): webhook receiver at "
           f"http://{_HOST}:{_PORT}/webhook/<slot>?contract=hhax-batch "
           f"(store_body={_WEBHOOK_STORE_BODY})")
     print(f"[availity-mock] boot_id={_BOOT_ID}")
